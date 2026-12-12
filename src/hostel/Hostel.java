@@ -12,7 +12,8 @@ public class Hostel {
     private final Map<String, Resident> residents = new LinkedHashMap<>();
     private final Map<String, Room> rooms = new LinkedHashMap<>();
     private final List<RoomAllocation> history = new ArrayList<>();
-    private final Map<String, RoomType> requests = new LinkedHashMap<>();
+    private final Map<Integer, RoomRequest> requests = new LinkedHashMap<>();
+    private int nextRequestId = 1;
     private int nextId = 1;
 
     public void registerResident(Resident resident) throws HostelException {
@@ -53,7 +54,11 @@ public class Hostel {
         for (RoomAllocation a : history) {
             if (a.getResident() == resident) throw new HostelException("Cannot delete a student with allocation history.");
         }
-        requests.remove(resident.getId());
+        for (RoomRequest request : requests.values()) {
+            if (request.getStudentId().equals(resident.getId())) {
+                throw new HostelException("Cannot delete a student with request history.");
+            }
+        }
         residents.remove(resident.getId());
     }
 
@@ -69,13 +74,39 @@ public class Hostel {
         Resident resident = findResident(id);
         if (type == null) throw new IllegalArgumentException("Select a room type.");
         if (resident.hasActiveRoom()) throw new HostelException("Student already has an active room.");
-        requests.put(resident.getId(), type); // requesting again updates the preference
+        RoomRequest pending = findPendingRequest(resident.getId());
+        if (pending != null) {
+            pending.updateRoomType(type);
+        } else {
+            RoomRequest request = new RoomRequest(nextRequestId, resident.getId(), type);
+            requests.put(nextRequestId, request);
+            nextRequestId++;
+        }
     }
 
     public void cancelRequest(String id) throws HostelException {
         Resident resident = findResident(id);
-        if (!requests.containsKey(resident.getId())) throw new HostelException("No pending request for this student.");
-        requests.remove(resident.getId());
+        requirePendingRequest(resident.getId()).cancel();
+    }
+
+    public void rejectRequest(String id) throws HostelException {
+        Resident resident = findResident(id);
+        requirePendingRequest(resident.getId()).reject();
+    }
+
+    private RoomRequest findPendingRequest(String id) {
+        for (RoomRequest request : requests.values()) {
+            if (request.isPending() && request.getStudentId().equals(id)) {
+                return request;
+            }
+        }
+        return null;
+    }
+
+    private RoomRequest requirePendingRequest(String id) throws HostelException {
+        RoomRequest request = findPendingRequest(id);
+        if (request == null) throw new HostelException("No pending request for this student.");
+        return request;
     }
 
     public RoomAllocation allocateRoom(String id, String number) throws HostelException {
@@ -83,16 +114,23 @@ public class Hostel {
         Room room = findRoom(number);
         if (resident.hasActiveRoom()) throw new HostelException("Student already has Room " + resident.getCurrentRoom().getRoomNo() + ".");
         if (room.isFull()) throw new RoomFullException(room.getRoomNo());
-        RoomType requested = requests.get(resident.getId());
+        RoomRequest pending = findPendingRequest(resident.getId());
+        RoomType requested = pending == null ? null : pending.getRoomType();
         if (requested != null && requested != room.getType()) {
             throw new HostelException("Student requested " + requested + ". Choose that room type or update/cancel the request first.");
         }
         RoomAllocation allocation = new RoomAllocation(nextId, resident, room, LocalDate.now(), null, AllocationStatus.ACTIVE);
         room.addOccupant(resident);
+        // If approval fails, undo the occupancy change before committing the allocation.
+        try {
+            if (pending != null) pending.approve(allocation.getAllocationId());
+        } catch (HostelException | RuntimeException e) {
+            room.removeOccupant(resident);
+            throw e;
+        }
         resident.setCurrentRoom(room);
         history.add(allocation);
         nextId++;
-        requests.remove(resident.getId());
         return allocation;
     }
 
@@ -137,5 +175,93 @@ public class Hostel {
         return result;
     }
     public List<RoomAllocation> getHistory() { return new ArrayList<>(history); }
-    public Map<String, RoomType> getPendingRequests() { return new LinkedHashMap<>(requests); }
+    // Retain the old pending-request view for compatibility with the original GUI.
+    public Map<String, RoomType> getPendingRequests() {
+        Map<String, RoomType> pending = new LinkedHashMap<>();
+        for (RoomRequest request : requests.values()) {
+            if (request.isPending()) pending.put(request.getStudentId(), request.getRoomType());
+        }
+        return pending;
+    }
+
+    public List<RoomRequest> getRequestHistory() {
+        return new ArrayList<>(requests.values());
+    }
+
+    public List<RoomRequest> getStudentRequests(String id) throws HostelException {
+        Resident resident = findResident(id);
+        List<RoomRequest> result = new ArrayList<>();
+        for (RoomRequest request : requests.values()) {
+            if (request.getStudentId().equals(resident.getId())) result.add(request);
+        }
+        return result;
+    }
+
+    // Restore a previously saved room request
+    void restoreRequest(RoomRequest request)
+            throws HostelException {
+
+        Resident resident =
+                findResident(request.getStudentId());
+
+        if (requests.containsKey(request.getRequestId())) {
+            throw new HostelException(
+                    "Duplicate request ID.");
+        }
+
+        if (request.getRequestId() == Integer.MAX_VALUE) {
+            throw new HostelException(
+                    "Invalid request ID.");
+        }
+
+        if (request.isPending()) {
+
+            if (resident.hasActiveRoom()) {
+                throw new HostelException(
+                        "Allocated student has a pending request.");
+            }
+
+            if (findPendingRequest(resident.getId()) != null) {
+                throw new HostelException(
+                        "Duplicate pending request.");
+            }
+        }
+
+        if (request.getStatus() == RequestStatus.APPROVED) {
+
+            boolean validAllocation = false;
+
+            for (RoomAllocation allocation : history) {
+
+                if (allocation.getAllocationId()
+                        == request.getAllocationId()
+                        && allocation.getResident() == resident
+                        && allocation.getRoom().getType()
+                        == request.getRoomType()) {
+
+                    validAllocation = true;
+                    break;
+                }
+            }
+
+            if (!validAllocation) {
+                throw new HostelException(
+                        "Invalid request allocation reference.");
+            }
+
+            for (RoomRequest existing : requests.values()) {
+                if (request.getAllocationId().equals(
+                        existing.getAllocationId())) {
+                    throw new HostelException(
+                            "Duplicate request allocation reference.");
+                }
+            }
+        }
+
+        requests.put(request.getRequestId(), request);
+
+        nextRequestId = Math.max(
+                nextRequestId, request.getRequestId() + 1);
+    }
+
 }

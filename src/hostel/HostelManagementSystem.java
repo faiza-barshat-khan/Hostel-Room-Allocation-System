@@ -2,7 +2,8 @@ package hostel;
 
 import java.io.IOException;
 import java.nio.file.Path;
-import java.util.Map;
+import javafx.scene.Node;
+import javafx.geometry.Pos;
 import java.util.function.Function;
 import javafx.application.Application;
 import javafx.beans.property.ReadOnlyStringWrapper;
@@ -14,14 +15,16 @@ import javafx.stage.Stage;
 
 /** JavaFX view and controller. All business rules are in Hostel. */
 public class HostelManagementSystem extends Application {
-    private final StorageManager storage = new StorageManager(Path.of("data", "hostel.txt"));
+    private final PortalStorageManager storage = new PortalStorageManager(Path.of("data", "hostel_v2.txt"));
+    private AccountRegistry accounts;
+    private Stage stage;
     private Hostel hostel;
     private String loadError;
     private Label status;
     private TableView<Resident> residentTable;
     private TableView<Room> roomTable;
     private TableView<RoomAllocation> historyTable;
-    private TableView<Map.Entry<String, RoomType>> requestTable;
+    private TableView<RoomRequest> requestTable;
     private TextField residentSearch;
     private TextField roomSearch;
     private CheckBox availableOnly;
@@ -31,17 +34,20 @@ public class HostelManagementSystem extends Application {
 
     @Override public void init() {
         try {
-            hostel = storage.load();
+            PortalStorageManager.Snapshot snapshot = storage.load();
+            hostel = snapshot.hostel();
+            accounts = snapshot.accounts();
         } catch (IOException e) {
             loadError = e.getMessage();
         }
     }
 
     @Override public void start(Stage stage) {
+        this.stage = stage;
         stage.setTitle("AUW Hostel Room Allocation System");
         if (loadError != null) {
             Label message = new Label("Could not load saved data. No changes will be saved.\n"
-                    + loadError + "\nBack up data/hostel.txt before repairing it.");
+                    + loadError + "\nBack up data/hostel_v2.txt before repairing it.");
             message.setWrapText(true);
             Button close = new Button("Close");
             close.setOnAction(e -> stage.close());
@@ -51,6 +57,191 @@ public class HostelManagementSystem extends Application {
             stage.show();
             return;
         }
+        stage.setMinWidth(800);
+        stage.setMinHeight(480);
+        stage.setOnCloseRequest(event -> {
+            if (!accounts.hasAdmin()) return;
+            try { storage.save(hostel, accounts); }
+            catch (IOException e) {
+                event.consume();
+                showError("Could not save. Fix the storage problem before closing.\n" + e.getMessage());
+            }
+        });
+        showHome();
+        stage.show();
+    }
+
+    // One local administrator is created on the first launch.
+    private void showHome() {
+        accounts.logout();
+        if (!accounts.hasAdmin()) {
+            PasswordField password = passwordField("Choose admin password (8+ characters)");
+            PasswordField confirm = passwordField("Confirm password");
+            Button create = new Button("Create administrator");
+            create.setOnAction(e -> {
+                try {
+                    if (!password.getText().equals(confirm.getText()))
+                        throw new HostelException("Passwords do not match.");
+                    accounts.initializeAdmin(password.getText());
+                    storage.save(hostel, accounts);
+                    showHome();
+                } catch (HostelException | IllegalArgumentException | IOException ex) {
+                    // If initialization succeeded but saving failed, allow normal login
+                    // and retry saving at the next operation or close.
+                    showError(ex.getMessage());
+                    if (accounts.hasAdmin()) showHome();
+                }
+            });
+            showPage("First-time administrator setup", new Label("Create the local admin account before student registration. Username: admin"), password, confirm, create);
+            return;
+        }
+        Button student = new Button("Student Portal");
+        student.setOnAction(e -> showLogin(UserRole.STUDENT));
+        Button admin = new Button("Administrator Portal");
+        admin.setOnAction(e -> showLogin(UserRole.ADMIN));
+        Button register = new Button("New student registration");
+        register.setOnAction(e -> showRegistration());
+        showPage("AUW Hostel Room Allocation System", new Label("Choose your portal"), student, admin, register,
+                new Label("Local desktop application | Example hostel fees"));
+    }
+
+    private PasswordField passwordField(String prompt) {
+        PasswordField field = new PasswordField();
+        field.setPromptText(prompt);
+        field.setMaxWidth(330);
+        return field;
+    }
+
+    private void showPage(String title, Node... nodes) {
+        Label heading = new Label(title);
+        heading.setStyle("-fx-font-size: 24px; -fx-font-weight: bold;");
+        VBox page = new VBox(16, heading);
+        page.getChildren().addAll(nodes);
+        page.setAlignment(Pos.CENTER);
+        page.setPadding(new Insets(25));
+        page.setStyle("-fx-background-color: #e9eef5;");
+        stage.setScene(new Scene(page, 1000, 620));
+    }
+
+    private Button backButton() {
+        Button back = new Button("Back to welcome screen");
+        back.setOnAction(e -> showHome());
+        return back;
+    }
+
+    private void showLogin(UserRole role) {
+        accounts.logout();
+        TextField id = field("Student ID");
+        id.setMaxWidth(330);
+        if (role == UserRole.ADMIN) {
+            id.setText("admin");
+            id.setEditable(false);
+        }
+        PasswordField password = passwordField("Password");
+        Button login = new Button("Log in");
+        login.setOnAction(e -> {
+            try {
+                accounts.login(id.getText(), password.getText(), role);
+                password.clear();
+                if (role == UserRole.ADMIN) showAdmin();
+                else showStudent();
+            } catch (HostelException ex) { showError(ex.getMessage()); }
+        });
+        showPage(role == UserRole.ADMIN ? "Administrator login" : "Student login", id, password, login, backButton());
+    }
+
+    private void showRegistration() {
+        accounts.logout();
+        TextField id = field("Student ID");
+        TextField name = field("Full name");
+        TextField contact = field("Phone or email (optional)");
+        id.setMaxWidth(330); name.setMaxWidth(330); contact.setMaxWidth(330);
+        PasswordField password = passwordField("Password (8+ characters)");
+        PasswordField confirm = passwordField("Confirm password");
+        Button register = new Button("Register");
+        register.setOnAction(e -> {
+            try {
+                if (!password.getText().equals(confirm.getText()))
+                    throw new HostelException("Passwords do not match.");
+                accounts.registerStudent(hostel, id.getText(), name.getText(), contact.getText(), password.getText());
+                try { storage.save(hostel, accounts); }
+                catch (IOException ex) { showError("Account created in memory but NOT saved. " + ex.getMessage()); }
+                showLogin(UserRole.STUDENT);
+            } catch (HostelException | IllegalArgumentException ex) { showError(ex.getMessage()); }
+        });
+        showPage("Student registration", id, name, contact, password, confirm, register, backButton());
+    }
+
+    private void showStudent() throws HostelException {
+        String id = accounts.requireRole(UserRole.STUDENT).getUserId();
+        Resident resident = hostel.findResident(id);
+        Label title = new Label("Student dashboard | " + resident.getName() + " (" + id + ")");
+        title.setStyle("-fx-font-size: 21px; -fx-font-weight: bold;");
+        Label current = new Label(resident.hasActiveRoom()
+                ? "Current room: " + resident.getCurrentRoom().getRoomNo() + " | " + resident.getCurrentRoom().getType()
+                    + " | BDT " + String.format("%.0f", resident.getCurrentRoom().calculateFee()) + " per month"
+                : "Current room: Not allocated");
+        Button logout = new Button("Log out");
+        logout.setOnAction(e -> showHome());
+        VBox header = new VBox(8, title, current, logout);
+        header.setPadding(new Insets(16));
+        header.setStyle("-fx-background-color: #e9eef5;");
+
+        TableView<Room> available = new TableView<>();
+        available.getColumns().add(column("Room", Room::getRoomNo));
+        available.getColumns().add(column("Type", r -> r.getType().name()));
+        available.getColumns().add(column("Capacity", r -> String.valueOf(r.getCapacity())));
+        available.getColumns().add(column("Free beds", r -> String.valueOf(r.getAvailableBeds())));
+        available.getColumns().add(column("Fee/month (BDT)", r -> String.format("%.0f", r.calculateFee())));
+        available.getItems().setAll(hostel.getAvailableRooms());
+        Tab roomTab = tab("Available rooms", new HBox(), new HBox(), available, "Fees are illustrative, per resident per month.");
+
+        TableView<RoomRequest> requests = new TableView<>();
+        addRequestColumns(requests);
+        requests.getItems().setAll(hostel.getStudentRequests(id));
+        ComboBox<RoomType> type = roomTypes();
+        RoomType pending = hostel.getPendingRequests().get(id);
+        if (pending != null) type.setValue(pending);
+        Button submit = new Button("Submit / update request");
+        Button cancel = new Button("Cancel pending request");
+        submit.setOnAction(e -> studentAction("Request submitted.", () ->
+                hostel.requestRoom(accounts.requireRole(UserRole.STUDENT).getUserId(), type.getValue())));
+        cancel.setOnAction(e -> studentAction("Request cancelled.", () ->
+                hostel.cancelRequest(accounts.requireRole(UserRole.STUDENT).getUserId())));
+        Tab requestTab = tab("My requests", new HBox(8, type, submit, cancel), new HBox(), requests,
+                "Only pending requests can be updated or cancelled. Approval occurs when a room is allocated.");
+
+        TableView<RoomAllocation> allocations = new TableView<>();
+        allocations.getColumns().add(column("Allocation ID", a -> String.valueOf(a.getAllocationId())));
+        allocations.getColumns().add(column("Room", a -> a.getRoom().getRoomNo()));
+        allocations.getColumns().add(column("Allocated", a -> a.getAllocatedDate().toString()));
+        allocations.getColumns().add(column("Vacated", a -> a.getVacatedDate() == null ? "-" : a.getVacatedDate().toString()));
+        allocations.getColumns().add(column("Status", a -> a.getStatus().name()));
+        for (RoomAllocation a : hostel.getHistory()) {
+            if (a.getResident().getId().equals(id)) allocations.getItems().add(a);
+        }
+        Tab history = tab("My allocations", new HBox(), new HBox(), allocations, "Only your own allocation history is shown.");
+        TabPane tabs = new TabPane(roomTab, requestTab, history);
+        tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
+        tabs.getSelectionModel().select(requestTab);
+        stage.setScene(new Scene(new BorderPane(tabs, header, null, null, null), 1000, 620));
+    }
+
+    private void studentAction(String message, Action action) {
+        try {
+            accounts.requireRole(UserRole.STUDENT);
+            action.run();
+            try { storage.save(hostel, accounts); }
+            catch (IOException ex) { showError("Change made but NOT saved: " + ex.getMessage()); showStudent(); return; }
+            Alert info = new Alert(Alert.AlertType.INFORMATION, message + " Saved.");
+            info.setHeaderText(null);
+            info.showAndWait();
+            showStudent();
+        } catch (HostelException | IllegalArgumentException ex) { showError(ex.getMessage()); }
+    }
+
+    private void showAdmin() throws HostelException {
+        accounts.requireRole(UserRole.ADMIN);
         status = new Label();
         residentTable = new TableView<>();
         roomTable = new TableView<>();
@@ -60,9 +251,11 @@ public class HostelManagementSystem extends Application {
         roomSearch = new TextField();
         availableOnly = new CheckBox("Available rooms only");
         summary = new Label();
-        Label heading = new Label("AUW Hostel Room Allocation System");
+        Label heading = new Label("Administrator dashboard");
         heading.setStyle("-fx-font-size: 21px; -fx-font-weight: bold;");
-        VBox header = new VBox(7, heading, summary);
+        Button logout = new Button("Log out");
+        logout.setOnAction(e -> showHome());
+        VBox header = new VBox(7, heading, summary, logout);
         header.setPadding(new Insets(16));
         header.setStyle("-fx-background-color: #e9eef5;");
 
@@ -74,40 +267,25 @@ public class HostelManagementSystem extends Application {
         refresh();
         status.setText("Ready. Data is saved automatically after changes and on normal exit.");
         stage.setScene(new Scene(root, 1000, 620));
-        stage.setMinWidth(800);
-        stage.setMinHeight(480);
-        // If saving fails at close, keep the window open rather than silently losing changes.
-        stage.setOnCloseRequest(event -> {
-            try { storage.save(hostel); }
-            catch (IOException e) {
-                event.consume();
-                showError("Could not save. Fix the storage problem before closing.\n" + e.getMessage());
-            }
-        });
-        stage.show();
-    }
 
-    @Override public void stop() {
-        if (hostel != null && loadError == null) {
-            try { storage.save(hostel); }
-            catch (IOException e) { System.err.println("Final save failed: " + e.getMessage()); }
-        }
     }
 
     private Tab residentsTab() {
         TextField id = field("Student ID");
         TextField name = field("Student name");
         TextField contact = field("Phone or email (optional)");
+        PasswordField password = passwordField("Temporary password (8+)");
+        password.setPrefWidth(175);
         Button add = new Button("Register student");
         add.setOnAction(e -> perform("Student registered.", () -> {
-            hostel.registerResident(new Resident(id.getText(), name.getText(), contact.getText()));
-            id.clear(); name.clear(); contact.clear();
+            accounts.registerStudent(hostel, id.getText(), name.getText(), contact.getText(), password.getText());
+            id.clear(); name.clear(); contact.clear(); password.clear();
         }));
         Button delete = new Button("Delete selected student");
         delete.setOnAction(e -> perform("Student deleted.", () -> {
             Resident selected = residentTable.getSelectionModel().getSelectedItem();
             if (selected == null) throw new HostelException("Select a student in the table first.");
-            hostel.deleteResident(selected.getId());
+            accounts.deleteStudent(hostel, selected.getId());
         }));
         residentTable.getColumns().add(column("Student ID", Resident::getId));
         residentTable.getColumns().add(column("Name", Resident::getName));
@@ -116,9 +294,9 @@ public class HostelManagementSystem extends Application {
         residentSearch.setPromptText("Search by ID, name or contact");
         residentSearch.setPrefWidth(290);
         residentSearch.textProperty().addListener((obs, oldValue, newValue) -> refreshResidents());
-        return tab("Residents", new HBox(8, id, name, contact, add),
+        return tab("Residents", new HBox(8, id, name, contact, password, add),
                 new HBox(10, residentSearch, delete), residentTable,
-                "Only students with no allocation history can be deleted.");
+                "Only students with no allocation or request history can be deleted.");
     }
 
     private Tab roomsTab() {
@@ -169,16 +347,37 @@ public class HostelManagementSystem extends Application {
     }
 
     private Tab requestsTab() {
-        TextField id = field("Student ID");
-        ComboBox<RoomType> type = roomTypes();
-        Button request = new Button("Submit / update request");
-        Button cancel = new Button("Cancel request");
-        request.setOnAction(e -> perform("Room request saved.", () -> hostel.requestRoom(id.getText(), type.getValue())));
-        cancel.setOnAction(e -> perform("Request cancelled.", () -> hostel.cancelRequest(id.getText())));
-        requestTable.getColumns().add(column("Student ID", Map.Entry::getKey));
-        requestTable.getColumns().add(column("Requested type", entry -> entry.getValue().name()));
-        return tab("Room Requests", new HBox(8, id, type, request, cancel), new HBox(),
-                requestTable, "Requests are saved permanently until cancelled or fulfilled. Allocate the requested type, or update the request.");
+        TextField room = field("Room number");
+        Button approve = new Button("Approve & allocate");
+        Button reject = new Button("Reject selected request");
+        approve.setOnAction(e -> perform("Request approved and room allocated.", () -> {
+            RoomRequest selected = selectedPendingRequest();
+            hostel.allocateRoom(selected.getStudentId(), room.getText());
+            room.clear();
+        }));
+        reject.setOnAction(e -> perform("Request rejected.", () -> {
+            RoomRequest selected = selectedPendingRequest();
+            hostel.rejectRequest(selected.getStudentId());
+        }));
+        addRequestColumns(requestTable);
+        return tab("Room Requests", new HBox(8, room, approve, reject), new HBox(), requestTable,
+                "Select a pending request. To approve, enter an available room of the requested type. All request history is retained.");
+    }
+
+    private RoomRequest selectedPendingRequest() throws HostelException {
+        RoomRequest request = requestTable.getSelectionModel().getSelectedItem();
+        if (request == null || !request.isPending()) throw new HostelException("Select a pending request first.");
+        return request;
+    }
+
+    private void addRequestColumns(TableView<RoomRequest> table) {
+        table.getColumns().add(column("Request ID", r -> String.valueOf(r.getRequestId())));
+        table.getColumns().add(column("Student ID", RoomRequest::getStudentId));
+        table.getColumns().add(column("Room type", r -> r.getRoomType().name()));
+        table.getColumns().add(column("Submitted", r -> r.getSubmittedDate().toString()));
+        table.getColumns().add(column("Status", r -> r.getStatus().name()));
+        table.getColumns().add(column("Decision", r -> r.getDecisionDate() == null ? "-" : r.getDecisionDate().toString()));
+        table.getColumns().add(column("Allocation ID", r -> r.getAllocationId() == null ? "-" : r.getAllocationId().toString()));
     }
 
     private TextField field(String prompt) {
@@ -235,7 +434,7 @@ public class HostelManagementSystem extends Application {
         refreshResidents();
         refreshRooms();
         historyTable.getItems().setAll(hostel.getHistory());
-        requestTable.getItems().setAll(hostel.getPendingRequests().entrySet());
+        requestTable.getItems().setAll(hostel.getRequestHistory());
         int freeBeds = 0;
         for (Room r : hostel.getRooms()) freeBeds += r.getAvailableBeds();
         summary.setText("Students: " + hostel.getResidents().size() + "    |    Rooms: " + hostel.getRooms().size()
@@ -248,10 +447,11 @@ public class HostelManagementSystem extends Application {
 
     private void perform(String success, Action action) {
         try {
+            accounts.requireRole(UserRole.ADMIN);
             action.run();
             refresh();
             try {
-                storage.save(hostel);
+                storage.save(hostel, accounts);
                 status.setText(success + " Saved.");
             } catch (IOException e) {
                 status.setText(success + " NOT saved. Changes remain in memory.");
