@@ -3,7 +3,7 @@
 
 ## Project Overview
 
-A Java-based desktop application developed for CSCI 2002 — Object Oriented Programming at Asian University for Women.
+A Java-based desktop application developed for CSCI 2002 — Object Oriented Programming at Asian University for Women built by Faiza Barshat Khan and Spriha Barua.
 
 The system provides separate student and administrator portals for managing hostel accommodation, room requests, room allocations and availability.
 
